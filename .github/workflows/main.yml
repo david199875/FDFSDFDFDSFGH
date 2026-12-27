@@ -1,0 +1,162 @@
+name: Windows Runner Intelligence Audit
+
+on:
+  workflow_dispatch:
+
+jobs:
+  audit-only:
+    runs-on: windows-latest
+
+    steps:
+      - name: Collect Full System Audit (Read-Only)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'SilentlyContinue'
+          $reportPath = Join-Path $env:GITHUB_WORKSPACE "runner-audit-report.md"
+
+          # 1) مواصفات النظام والموارد
+          $os = Get-CimInstance Win32_OperatingSystem
+          $cs = Get-CimInstance Win32_ComputerSystem
+          $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+          $driveC = Get-PSDrive C
+
+          $totalRAM = [math]::Round($os.TotalVisibleMemorySize / 1MB, 2)
+          $freeRAM  = [math]::Round($os.FreePhysicalMemory / 1MB, 2)
+          $usedDisk = [math]::Round($driveC.Used / 1GB, 2)
+          $freeDisk = [math]::Round($driveC.Free / 1GB, 2)
+
+          # 2) جرد وتصنيف البرامج المثبتة (تحليل فقط دون أي حذف)
+          $keepRegex  = 'TightVNC|Google Chrome|Microsoft Visual C\+\+|Microsoft Edge WebView2|Universal CRT|Application Compatibility|PowerShell 7'
+          $heavyRegex = 'MySQL|PostgreSQL|MongoDB|SQL Server|Azure|IIS'
+
+          $regPaths = @(
+              'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+              'HKLM:\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+          )
+
+          $apps = Get-ItemProperty $regPaths -ErrorAction SilentlyContinue |
+              Where-Object { $_.DisplayName } |
+              Sort-Object DisplayName -Unique |
+              Select-Object DisplayName, DisplayVersion, Publisher,
+                  @{Name='Category'; Expression={
+                      if ($_.DisplayName -match $keepRegex) { 'ESSENTIAL' }
+                      elseif ($_.DisplayName -match $heavyRegex) { 'HEAVY_SERVICE' }
+                      else { 'OPTIONAL' }
+                  }}
+
+          $essentialApps = @($apps | Where-Object { $_.Category -eq 'ESSENTIAL' })
+          $heavyApps     = @($apps | Where-Object { $_.Category -eq 'HEAVY_SERVICE' })
+          $optionalApps  = @($apps | Where-Object { $_.Category -eq 'OPTIONAL' })
+
+          # 3) العمليات الأكثر استهلاكًا للذاكرة والمعالج
+          $topRam = Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 20 `
+              Name, Id, @{Name='RAM_MB'; Expression={[math]::Round($_.WorkingSet64 / 1MB, 1)}},
+              @{Name='CPU_s'; Expression={[math]::Round($_.CPU, 1)}}
+
+          # 4) الخدمات العاملة حاليًا (مع تمييز التليمتري وقواعد البيانات)
+          $runningServices = Get-Service | Where-Object { $_.Status -eq 'Running' } |
+              Sort-Object DisplayName |
+              Select-Object Name, DisplayName, StartType
+
+          $telemetryRunning = $runningServices | Where-Object {
+              $_.Name -match 'DiagTrack|dmwappushservice|WerSvc|DoSvc|WSearch'
+          }
+
+          $heavyRunning = $runningServices | Where-Object {
+              $_.DisplayName -match $heavyRegex -or $_.Name -match $heavyRegex
+          }
+
+          # 5) مهام الجدولة الخاصة بجمع البيانات (حالتها الحالية فقط)
+          $tasks = @(
+              Get-ScheduledTask -TaskPath '\Microsoft\Windows\Application Experience\' -ErrorAction SilentlyContinue
+              Get-ScheduledTask -TaskPath '\Microsoft\Windows\Customer Experience Improvement Program\' -ErrorAction SilentlyContinue
+          ) | Select-Object TaskPath, TaskName, State
+
+          # 6) برامج بدء التشغيل
+          $startup = Get-CimInstance Win32_StartupCommand | Select-Object Name, Command, Location
+
+          # 7) المنافذ المفتوحة والشبكة (TCP Listening)
+          $listening = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
+              Sort-Object LocalPort -Unique |
+              Select-Object LocalAddress, LocalPort, OwningProcess,
+                  @{Name='ProcessName'; Expression={(Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).Name}}
+
+          # 8) بناء التقرير
+          $md = @()
+          $md += "# تقرير الاستكشاف الشامل لـ Windows Runner (قراءة فقط)"
+          $md += "- **التاريخ:** $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+          $md += "- **النظام:** $($os.Caption) ($($os.Version))"
+          $md += "- **المعالج:** $($cpu.Name) ($($cs.NumberOfLogicalProcessors) أنوية منطقية)"
+          $md += "- **الذاكرة (RAM):** متاح $freeRAM GB من أصل $totalRAM GB"
+          $md += "- **القرص C:** مستخدم $usedDisk GB | متاح $freeDisk GB"
+          $md += ""
+          $md += "## ملخص الجرد"
+          $md += "- **إجمالي البرامج المثبتة:** $($apps.Count)"
+          $md += "- **أساسية/مقترح إبقاؤها (ESSENTIAL):** $($essentialApps.Count)"
+          $md += "- **ثقيلة/قواعد بيانات وخوادم (HEAVY_SERVICE):** $($heavyApps.Count)"
+          $md += "- **اختيارية/أدوات تطوير (OPTIONAL):** $($optionalApps.Count)"
+          $md += "- **الخدمات العاملة حاليًا:** $($runningServices.Count)"
+          $md += ""
+          $md += "## 1. خدمات التليمتري والمراقبة العاملة حاليًا"
+          if ($telemetryRunning) {
+              $md += "| الاسم | الوصف | نوع البدء |"
+              $md += "|---|---|---|"
+              $md += ($telemetryRunning | ForEach-Object { "| $($_.Name) | $($_.DisplayName) | $($_.StartType) |" })
+          } else {
+              $md += "- لا توجد خدمات تليمتري مطابقة قيد التشغيل."
+          }
+          $md += ""
+          $md += "## 2. خدمات قواعد البيانات والخوادم العاملة حاليًا"
+          if ($heavyRunning) {
+              $md += "| الاسم | الوصف | نوع البدء |"
+              $md += "|---|---|---|"
+              $md += ($heavyRunning | ForEach-Object { "| $($_.Name) | $($_.DisplayName) | $($_.StartType) |" })
+          } else {
+              $md += "- لا توجد خدمات قواعد بيانات قيد التشغيل."
+          }
+          $md += ""
+          $md += "## 3. مهام الجدولة المرتبطة بجمع البيانات"
+          if ($tasks) {
+              $md += "| المهمة | المسار | الحالة |"
+              $md += "|---|---|---|"
+              $md += ($tasks | ForEach-Object { "| $($_.TaskName) | $($_.TaskPath) | $($_.State) |" })
+          }
+          $md += ""
+          $md += "## 4. أعلى 20 عملية استهلاكًا للذاكرة (RAM)"
+          $md += "| العملية | PID | RAM (MB) | CPU (s) |"
+          $md += "|---|---|---|---|"
+          $md += ($topRam | ForEach-Object { "| $($_.Name) | $($_.Id) | $($_.RAM_MB) | $($_.CPU_s) |" })
+          $md += ""
+          $md += "## 5. المنافذ المفتوحة للاستماع (Listening Ports)"
+          $md += "| العنوان | المنفذ | PID | العملية |"
+          $md += "|---|---|---|---|"
+          $md += ($listening | ForEach-Object { "| $($_.LocalAddress) | $($_.LocalPort) | $($_.OwningProcess) | $($_.ProcessName) |" })
+          $md += ""
+          $md += "## 6. برامج بدء التشغيل"
+          if ($startup) {
+              $md += ($startup | ForEach-Object { "- **$($_.Name):** $($_.Command)" })
+          }
+          $md += ""
+          $md += "## 7. البرامج الأساسية المقترح إبقاؤها (ESSENTIAL)"
+          $md += ($essentialApps | ForEach-Object { "- **$($_.DisplayName)** ($($_.DisplayVersion))" })
+          $md += ""
+          $md += "## 8. برامج قواعد البيانات والخوادم (HEAVY_SERVICE)"
+          $md += ($heavyApps | ForEach-Object { "- $($_.DisplayName) ($($_.DisplayVersion))" })
+          $md += ""
+          $md += "## 9. جميع البرامج الاختيارية المثبتة (OPTIONAL)"
+          $md += ($optionalApps | ForEach-Object { "- $($_.DisplayName) ($($_.DisplayVersion))" })
+
+          $md -join "`r`n" | Out-File -FilePath $reportPath -Encoding UTF8
+
+          if ($env:GITHUB_STEP_SUMMARY) {
+              Get-Content -Path $reportPath -Raw -Encoding UTF8 | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding UTF8
+          }
+
+          Write-Host "اكتمل الفحص (قراءة فقط): $reportPath"
+
+      - name: Upload Audit Report
+        uses: actions/upload-artifact@v4
+        with:
+          name: runner-audit-report
+          path: runner-audit-report.md
+          
